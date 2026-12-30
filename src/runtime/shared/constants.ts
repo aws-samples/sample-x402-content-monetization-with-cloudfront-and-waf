@@ -43,6 +43,12 @@ export const Headers = {
   /** Standard Cache-Control header. */
   CACHE_CONTROL: 'cache-control',
 
+  /** Read-only in origin-response events: must be returned unchanged. */
+  VIA: 'via',
+
+  /** Read-only in origin-response events: must be returned unchanged. */
+  TRANSFER_ENCODING: 'transfer-encoding',
+
   /** Payment-Required header in x402 responses. */
   PAYMENT_REQUIRED: 'PAYMENT-REQUIRED',
 

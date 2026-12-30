@@ -13,6 +13,7 @@ import type { x402HTTPResourceServer, HTTPResponseInstructions } from '@x402/cor
 import { CloudFrontHTTPAdapter } from './cloudfront-http-adapter';
 import { createX402Server, type X402ServerConfig } from './x402-server';
 import { removeHeader, attachHeader } from './cloudfront-adapter';
+import { createSettlementFailedResponse } from './to-lambda-response';
 import {
   Headers,
   RequestResultType,
@@ -143,10 +144,10 @@ export function createX402Middleware(config: X402ServerConfig) {
         return { type: ResponseResultType.SETTLED, response, transactionHash };
       }
 
-      // Settlement failed — return error details
+      // Settlement failed: withhold the content, no payment was received
       return {
         type: ResponseResultType.SETTLEMENT_FAILED,
-        response,
+        response: createSettlementFailedResponse(response, settleResult.headers),
         error: settleResult.errorReason,
       };
     },

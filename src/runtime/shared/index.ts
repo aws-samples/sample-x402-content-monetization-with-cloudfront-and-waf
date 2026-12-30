@@ -37,7 +37,7 @@ export { createX402Middleware } from './x402-middleware';
 export type { OriginRequestResult, OriginResponseResult } from './x402-middleware';
 
 // Re-export response utilities
-export { toLambdaResponse } from './to-lambda-response';
+export { toLambdaResponse, createSettlementFailedResponse } from './to-lambda-response';
 
 // Re-export runtime-only types
 export type { EdgeConfig } from './types';

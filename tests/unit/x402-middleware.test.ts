@@ -294,7 +294,7 @@ describe('createX402Middleware', () => {
       expect(mockProcessSettlement).toHaveBeenCalledWith(payload, requirements);
     });
 
-    it('should return settlement-failed on failed settlement', async () => {
+    it('should withhold the content and return a 402 on failed settlement', async () => {
       const payload = { signature: '0xabc' };
       const requirements = { scheme: 'exact' };
       const pendingData = encodePendingSettlement(payload, requirements);
@@ -311,13 +311,35 @@ describe('createX402Middleware', () => {
       mockProcessSettlement.mockResolvedValueOnce({
         success: false,
         errorReason: 'Insufficient funds for settlement',
+        headers: { 'PAYMENT-RESPONSE': 'encoded-failure' },
       });
+      response.body = 'paid content';
+      response.headers = {
+        etag: [{ key: 'ETag', value: '"paid-object"' }],
+        'content-encoding': [{ key: 'Content-Encoding', value: 'gzip' }],
+        'cache-control': [{ key: 'Cache-Control', value: 'max-age=3600' }],
+        via: [{ key: 'Via', value: '1.1 origin' }],
+        'transfer-encoding': [{ key: 'Transfer-Encoding', value: 'chunked' }],
+      };
 
       const middleware = createX402Middleware(TEST_CONFIG);
       const result = await middleware.processOriginResponse(request, response);
 
       expect(result.type).toBe('settlement-failed');
       expect(result.error).toBe('Insufficient funds for settlement');
+      expect(result.response).toEqual({
+        status: '402',
+        statusDescription: 'Payment Required',
+        headers: {
+          'payment-response': [{ key: 'PAYMENT-RESPONSE', value: 'encoded-failure' }],
+          'content-type': [{ key: 'Content-Type', value: 'application/json' }],
+          'cache-control': [{ key: 'Cache-Control', value: 'no-store' }],
+          // Read-only in origin-response events, so they must survive unchanged
+          via: [{ key: 'Via', value: '1.1 origin' }],
+          'transfer-encoding': [{ key: 'Transfer-Encoding', value: 'chunked' }],
+        },
+        body: JSON.stringify({ error: 'Settlement failed' }),
+      });
     });
 
     it('should throw on malformed base64 in pending settlement header', async () => {
