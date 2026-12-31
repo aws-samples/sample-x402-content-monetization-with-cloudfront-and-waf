@@ -396,7 +396,7 @@ describe('Property 5: 402 response contains correct payment requirements', () =>
    * - scheme: "exact"
    * - network: matches the configured network
    * - maxAmountRequired: price converted to atomic units (price * 1_000_000)
-   * - resource: full URL (https://host/path)
+   * - resource: full URL (https://distribution-domain/path)
    * - payTo: matches the configured PayTo address
    * - maxTimeoutSeconds: 30
    */
@@ -471,7 +471,7 @@ describe('Property 5: 402 response contains correct payment requirements', () =>
           expect(accept.maxAmountRequired).toBe(expectedAtomicUnits);
 
           // Verify resource is the full URL
-          const expectedResource = `https://${host}${path}`;
+          const expectedResource = `https://d123.cloudfront.net${path}`;
           expect(accept.resource).toBe(expectedResource);
 
           // Verify payTo matches the configured PayTo address
@@ -752,7 +752,7 @@ describe('Property 3: Lambda@Edge route action header interpretation', () => {
           expect(body.accepts).toHaveLength(1);
           expect(body.accepts[0].payTo).toBe(mockEdgeConfig.payTo);
           expect(body.accepts[0].network).toBe(mockEdgeConfig.network);
-          expect(body.accepts[0].resource).toBe(`https://${host}${path}`);
+          expect(body.accepts[0].resource).toBe(`https://d123.cloudfront.net${path}`);
           
           // Config loader SHOULD be called (payment flow initiated)
           expect(mockGetEdgeConfig).toHaveBeenCalled();

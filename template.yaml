@@ -357,9 +357,24 @@ Resources:
         CloudWatchMetricsEnabled: true
         MetricName: !Sub '${AWS::StackName}-rule-group'
 
+  # Fills the rule group during deployment. The web ACL waits for it, and the
+  # distribution waits for the web ACL, so content is never served before its
+  # pricing rules exist. If the sync fails, the deployment fails.
+  InitialWafSync:
+    Type: Custom::WafSync
+    DependsOn:
+      - SsmRouteConfig
+      - WafSyncLogGroup
+    Properties:
+      ServiceToken: !GetAtt WafSyncFunction.Arn
+      ServiceTimeout: 120
+      # Runs again if the rule group is replaced
+      RuleGroupId: !GetAtt WafRuleGroup.Id
+
   # AWS WAF web ACL - associates Bot Control and the dynamic rule group
   WafWebAcl:
     Type: AWS::WAFv2::WebACL
+    DependsOn: InitialWafSync
     Properties:
       Name: !Sub '${AWS::StackName}-web-acl'
       Scope: CLOUDFRONT
@@ -557,7 +572,7 @@ Resources:
       SourceArn: !GetAtt WafSyncSsmChangeRule.Arn
 
   # Scheduled Amazon EventBridge rule — runs AWS WAF Sync every 5 minutes as a catch-up mechanism
-  # Ensures rules are populated on initial stack creation and recovers from missed events
+  # Recovers from missed events and refills the rule group if it is ever emptied
   WafSyncScheduleRule:
     Type: AWS::Events::Rule
     Properties:
@@ -565,7 +580,7 @@ Resources:
       Description: >
         Triggers WAF Sync function every 5 minutes to ensure WAF rules stay in sync
         with route config. Acts as a catch-up for missed SSM change events and
-        guarantees initial rule population after stack creation.
+        refills the rule group if it is ever emptied.
       ScheduleExpression: 'rate(5 minutes)'
       Targets:
         - Id: WafSyncScheduleTarget

@@ -140,7 +140,7 @@ aws ssm put-parameter \
   --overwrite
 ```
 
-Changes propagate to WAF within seconds via EventBridge. A scheduled sync runs every 5 minutes as a catch-up mechanism. You can also use the visual editor at `/editor/index.html`.
+Changes propagate to WAF within seconds via EventBridge. A scheduled sync runs every 5 minutes as a catch-up mechanism. The first sync runs during deployment, before the site is published; if it fails, for example because the route config is invalid, the deployment fails. You can also use the visual editor at `/editor/index.html`.
 
 ## AI Activity Dashboard
 

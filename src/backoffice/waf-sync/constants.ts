@@ -112,6 +112,9 @@ export const SsmParameterType = {
 
 export const AwsErrors = {
   PARAMETER_NOT_FOUND: 'ParameterNotFound',
+  /** SSM and WAF report missing permissions under different names. */
+  ACCESS_DENIED: ['AccessDeniedException', 'AccessDenied'] as readonly string[],
+  WAF_OPTIMISTIC_LOCK: 'WAFOptimisticLockException',
 } as const;
 
 // ---------------------------------------------------------------------------
