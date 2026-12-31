@@ -29,7 +29,7 @@ import {
 import { mockClient } from 'aws-sdk-client-mock';
 import 'aws-sdk-client-mock-jest';
 
-import { handler, _setSsmClient, _setWafv2Client } from '../../src/backoffice/waf-sync/handler';
+import { handler, _setSsmClient, _setWafv2Client, _setRetryDelayMs } from '../../src/backoffice/waf-sync/handler';
 import { computeHash } from '../../src/backoffice/waf-sync/change-detector';
 
 // Create mock clients
@@ -178,10 +178,11 @@ function setupSsmMock(
 /**
  * Set up WAFv2 mock for GetRuleGroup and UpdateRuleGroup.
  */
-function setupWafv2Mock(): void {
+function setupWafv2Mock({ empty = false } = {}): void {
   wafv2Mock.on(GetRuleGroupCommand).resolves({
     LockToken: TEST_LOCK_TOKEN,
     RuleGroup: {
+      Rules: empty ? [] : [{ Name: 'existing', Priority: 0, Statement: {}, VisibilityConfig: undefined }],
       Name: TEST_WAF_RULE_GROUP_NAME,
       Id: TEST_WAF_RULE_GROUP_ID,
       Capacity: 1000,
@@ -244,8 +245,7 @@ describe('WAF Sync Handler - Integration Tests', () => {
       // Act
       await handler(createSsmChangeEvent());
 
-      // Assert: WAF should NOT be called
-      expect(wafv2Mock.commandCalls(GetRuleGroupCommand)).toHaveLength(0);
+      // Assert: WAF rules should NOT be updated
       expect(wafv2Mock.commandCalls(UpdateRuleGroupCommand)).toHaveLength(0);
 
       // Assert: Hash should NOT be stored (no change)
@@ -266,8 +266,7 @@ describe('WAF Sync Handler - Integration Tests', () => {
       // Act
       await handler(createScheduledEvent());
 
-      // Assert: WAF should NOT be called
-      expect(wafv2Mock.commandCalls(GetRuleGroupCommand)).toHaveLength(0);
+      // Assert: WAF rules should NOT be updated
       expect(wafv2Mock.commandCalls(UpdateRuleGroupCommand)).toHaveLength(0);
     });
   });
@@ -687,9 +686,115 @@ describe('WAF Sync Handler - Integration Tests', () => {
       // Act
       await handler(createScheduledEvent());
 
-      // Assert: WAF should NOT be called
-      expect(wafv2Mock.commandCalls(GetRuleGroupCommand)).toHaveLength(0);
+      // Assert: WAF rules should NOT be updated
       expect(wafv2Mock.commandCalls(UpdateRuleGroupCommand)).toHaveLength(0);
+    });
+  });
+
+  describe('Scenario: Empty rule group', () => {
+    it('should write the rules even when the hash matches a previous sync', async () => {
+      setupSsmMock(SIMPLE_ROUTE_CONFIG, computeHash(SIMPLE_ROUTE_CONFIG as never));
+      setupWafv2Mock({ empty: true });
+
+      await handler(createScheduledEvent());
+
+      expect(wafv2Mock).toHaveReceivedCommandTimes(UpdateRuleGroupCommand, 1);
+    });
+  });
+
+  describe('Scenario: CloudFormation custom resource', () => {
+    const originalFetch = global.fetch;
+    let fetchMock: jest.Mock;
+
+    beforeEach(() => {
+      fetchMock = jest.fn().mockResolvedValue({ ok: true, status: 200 });
+      global.fetch = fetchMock as unknown as typeof fetch;
+      _setRetryDelayMs(0);
+    });
+
+    afterEach(() => {
+      global.fetch = originalFetch;
+      _setRetryDelayMs(5000);
+    });
+
+    const cfnEvent = (RequestType: 'Create' | 'Update' | 'Delete') => ({
+      RequestType,
+      ResponseURL: 'https://cfn.example.com/response',
+      StackId: 'stack-id',
+      RequestId: 'request-id',
+      LogicalResourceId: 'InitialWafSync',
+    });
+
+    function sentResponse(): Record<string, string> {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0];
+      expect(url).toBe('https://cfn.example.com/response');
+      expect(init.method).toBe('PUT');
+      return JSON.parse(init.body);
+    }
+
+    it.each(['Create', 'Update'] as const)('should write the rules, then report success on %s', async (type) => {
+      setupSsmMock(SIMPLE_ROUTE_CONFIG);
+      setupWafv2Mock({ empty: true });
+      fetchMock.mockImplementation(async () => {
+        expect(wafv2Mock).toHaveReceivedCommandTimes(UpdateRuleGroupCommand, 1);
+        return { ok: true, status: 200 };
+      });
+
+      await handler(cfnEvent(type));
+
+      expect(sentResponse()).toMatchObject({
+        Status: 'SUCCESS',
+        StackId: 'stack-id',
+        RequestId: 'request-id',
+        LogicalResourceId: 'InitialWafSync',
+        PhysicalResourceId: `${TEST_WAF_RULE_GROUP_NAME}-initial-sync`,
+      });
+    });
+
+    it('should report failure without retrying when the route config is invalid', async () => {
+      setupSsmMock({ notRoutes: true });
+      setupWafv2Mock({ empty: true });
+
+      await handler(cfnEvent('Create'));
+
+      const response = sentResponse();
+      expect(response.Status).toBe('FAILED');
+      expect(response.Reason).toContain('Invalid Route_Config');
+      expect(ssmMock).toHaveReceivedCommandTimes(GetParameterCommand, 1);
+      expect(wafv2Mock).not.toHaveReceivedCommand(UpdateRuleGroupCommand);
+    });
+
+    it.each(['AccessDeniedException', 'WAFOptimisticLockException'])('should retry on %s', async (name) => {
+      setupSsmMock(SIMPLE_ROUTE_CONFIG);
+      setupWafv2Mock({ empty: true });
+      wafv2Mock
+        .on(UpdateRuleGroupCommand)
+        .rejectsOnce(Object.assign(new Error('not yet'), { name }))
+        .resolves({});
+
+      await handler(cfnEvent('Create'));
+
+      expect(sentResponse().Status).toBe('SUCCESS');
+      expect(wafv2Mock).toHaveReceivedCommandTimes(UpdateRuleGroupCommand, 2);
+    });
+
+    it('should report failure when retries run out', async () => {
+      setupSsmMock(SIMPLE_ROUTE_CONFIG);
+      setupWafv2Mock({ empty: true });
+      wafv2Mock.on(UpdateRuleGroupCommand).rejects(Object.assign(new Error('denied'), { name: 'AccessDeniedException' }));
+
+      await handler(cfnEvent('Create'));
+
+      expect(sentResponse().Status).toBe('FAILED');
+      expect(wafv2Mock).toHaveReceivedCommandTimes(UpdateRuleGroupCommand, 5);
+    });
+
+    it('should leave the rules alone on Delete', async () => {
+      await handler(cfnEvent('Delete'));
+
+      expect(sentResponse().Status).toBe('SUCCESS');
+      expect(wafv2Mock).not.toHaveReceivedCommand(UpdateRuleGroupCommand);
     });
   });
 

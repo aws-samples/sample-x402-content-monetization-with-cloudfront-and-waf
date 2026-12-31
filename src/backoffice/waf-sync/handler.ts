@@ -8,12 +8,14 @@
  * 1. Reads Route_Config from SSM Parameter Store
  * 2. Computes a hash of the Route_Config content
  * 3. Compares hash against the last-synced hash (stored in SSM)
- * 4. If unchanged → skips WAF update, logs "no changes detected"
- * 5. If changed → translates Route_Config to WAF rules and updates WAF_Rule_Group
+ * 4. If unchanged and the rule group has rules → skips WAF update, logs "no changes detected"
+ * 5. Otherwise → translates Route_Config to WAF rules and updates WAF_Rule_Group
  * 6. Stores the new hash for next comparison
  *
  * Triggered by:
+ * - CloudFormation custom resource, before the web ACL uses the rule group
  * - EventBridge rule matching SSM Parameter Store change events (near-instant)
+ * - EventBridge schedule, as a catch-up mechanism
  *
  * Since this is a regional Lambda (not Lambda@Edge), it CAN use environment variables:
  * - STACK_NAME: CloudFormation stack name
@@ -506,6 +508,23 @@ function toAwsRules(rules: WafRule[]): Record<string, unknown>[] {
 }
 
 /**
+ * Check whether the rule group has no rules, which means that nothing is
+ * priced or blocked. The stored hash can't show this: it outlives the stack,
+ * so a stack redeployed under the same name starts with a matching hash and
+ * an empty rule group.
+ */
+async function isRuleGroupEmpty(): Promise<boolean> {
+  const result = await wafv2Client.send(
+    new GetRuleGroupCommand({
+      Name: getEnv(WafEnvVars.WAF_RULE_GROUP_NAME),
+      Scope: WafScope.CLOUDFRONT,
+      Id: getEnv(WafEnvVars.WAF_RULE_GROUP_ID),
+    }),
+  );
+  return !result.RuleGroup?.Rules?.length;
+}
+
+/**
  * Update the WAF Rule Group with the new set of rules.
  * Uses optimistic locking via LockToken from GetRuleGroup.
  */
@@ -568,6 +587,72 @@ interface EventBridgeEvent {
   [key: string]: unknown;
 }
 
+/** CloudFormation custom resource request. */
+interface CloudFormationEvent {
+  RequestType: 'Create' | 'Update' | 'Delete';
+  ResponseURL: string;
+  StackId: string;
+  RequestId: string;
+  LogicalResourceId: string;
+}
+
+// ---------------------------------------------------------------------------
+// CloudFormation Custom Resource
+// ---------------------------------------------------------------------------
+
+const MAX_ATTEMPTS = 5;
+let retryDelayMs = 5000;
+
+/** New IAM permissions can take a few seconds to apply, and syncs can overlap. */
+function isRetryable(error: unknown): boolean {
+  return error instanceof Error &&
+    (AwsErrors.ACCESS_DENIED.includes(error.name) || error.name === AwsErrors.WAF_OPTIMISTIC_LOCK);
+}
+
+async function syncWithRetry(): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await syncRules();
+    } catch (error) {
+      if (attempt === MAX_ATTEMPTS || !isRetryable(error)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    }
+  }
+}
+
+/**
+ * Sync during a deployment. The web ACL depends on this resource, so a failed
+ * sync fails the deployment instead of publishing content without pricing.
+ */
+async function handleCloudFormationEvent(event: CloudFormationEvent): Promise<void> {
+  let status = 'SUCCESS';
+  let reason = '';
+  try {
+    if (event.RequestType !== 'Delete') {
+      await syncWithRetry();
+    }
+  } catch (error) {
+    status = 'FAILED';
+    reason = `WAF sync failed: ${error instanceof Error ? error.message : String(error)}`;
+  }
+
+  const response = await fetch(event.ResponseURL, {
+    method: 'PUT',
+    headers: { 'content-type': '' }, // the presigned URL is signed without one
+    body: JSON.stringify({
+      Status: status,
+      Reason: reason,
+      PhysicalResourceId: `${getEnv(WafEnvVars.WAF_RULE_GROUP_NAME)}-initial-sync`,
+      StackId: event.StackId,
+      RequestId: event.RequestId,
+      LogicalResourceId: event.LogicalResourceId,
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(`CloudFormation response failed with HTTP ${response.status}`);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Public API — Handler
 // ---------------------------------------------------------------------------
@@ -575,24 +660,40 @@ interface EventBridgeEvent {
 /**
  * WAF Sync Function entry point.
  *
- * Handles both EventBridge SSM change events and scheduled events.
- * Both trigger the same sync logic:
- * 1. Read Route_Config from SSM
- * 2. Compute hash and compare against stored hash
- * 3. If changed → translate to WAF rules and update WAF_Rule_Group
- * 4. Store new hash
- *
- * @param event - EventBridge event (SSM change or scheduled)
+ * @param event - EventBridge event (SSM change or scheduled), or a
+ *   CloudFormation custom resource request
  *
  */
-export const handler = async (event: EventBridgeEvent): Promise<void> => {
-  const detailType = event['detail-type'] ?? 'Unknown';
+export const handler = async (
+  event: EventBridgeEvent | CloudFormationEvent,
+): Promise<void> => {
+  const isCloudFormation = 'ResponseURL' in event && 'RequestType' in event;
   console.log(JSON.stringify({
     message: 'WAF sync triggered',
-    detailType,
-    source: event.source ?? 'unknown',
+    detailType: isCloudFormation
+      ? `CloudFormation ${event.RequestType}`
+      : (event as EventBridgeEvent)['detail-type'] ?? 'Unknown',
+    source: isCloudFormation
+      ? 'aws.cloudformation'
+      : (event as EventBridgeEvent).source ?? 'unknown',
   }));
 
+  if (isCloudFormation) {
+    await handleCloudFormationEvent(event as CloudFormationEvent);
+  } else {
+    await syncRules();
+  }
+};
+
+/**
+ * Bring the WAF rule group in line with the Route_Config:
+ * 1. Read Route_Config from SSM
+ * 2. Compute hash and compare against stored hash
+ * 3. If changed, or the rule group is empty → translate to WAF rules and
+ *    update WAF_Rule_Group
+ * 4. Store new hash
+ */
+async function syncRules(): Promise<void> {
   // Step 1: Read Route_Config from SSM Parameter Store
   let routeConfigJson: string;
   try {
@@ -631,8 +732,8 @@ export const handler = async (event: EventBridgeEvent): Promise<void> => {
     throw error;
   }
 
-  // Step 4: Check if config has changed
-  if (!hasChanged(currentHash, lastHash)) {
+  // Step 4: Skip if the config is unchanged and its rules are in place
+  if (!hasChanged(currentHash, lastHash) && !(await isRuleGroupEmpty())) {
     console.log(JSON.stringify({
       message: 'No changes detected',
       hash: currentHash,
@@ -706,7 +807,7 @@ export const handler = async (event: EventBridgeEvent): Promise<void> => {
     hash: currentHash,
     ruleCount: wafRules.length,
   }));
-};
+}
 
 // ---------------------------------------------------------------------------
 // Test Helpers (exported for testing purposes only)
@@ -724,6 +825,11 @@ export function _setSsmClient(client: SSMClient): void {
  */
 export function _setWafv2Client(client: WAFV2Client): void {
   wafv2Client = client;
+}
+
+/** Override the delay between retries. Used in tests to avoid waiting. */
+export function _setRetryDelayMs(ms: number): void {
+  retryDelayMs = ms;
 }
 
 /**

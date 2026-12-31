@@ -316,6 +316,8 @@ describe('x402 full-flow integration (real @x402/core + @x402/evm)', () => {
     // decoded it into the JSON body. Assert the challenge is well-formed.
     const decoded = JSON.parse(response.body as string);
     expect(decoded.x402Version).toBe(X402_VERSION);
+    // The buyer sees the public address, not the origin named in the Host header.
+    expect(decoded.resource.url).toBe(`https://${DISTRIBUTION_DOMAIN}/api/premium`);
     expect(Array.isArray(decoded.accepts)).toBe(true);
     const req = decoded.accepts[0];
     expect(req.scheme).toBe('exact');

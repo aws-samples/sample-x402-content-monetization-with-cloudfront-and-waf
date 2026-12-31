@@ -332,10 +332,10 @@ describe('Origin Request Handler Integration Tests', () => {
         }),
       );
 
-      // Verify processOriginRequest was called with request and host
+      // Verify processOriginRequest was called with request and distribution domain
       expect(mockProcessOriginRequest).toHaveBeenCalledWith(
         expect.any(Object), // request
-        'api.publisher.example.com', // host from headers
+        'd123abc.cloudfront.net', // not the Host header, which names the origin
       );
     });
   });

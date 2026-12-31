@@ -110,9 +110,11 @@ export const handler = async (
   };
 
   // Delegate to x402 middleware for payment verification
+  // The Host header names the origin here, so use the distribution's own domain
+  // in the payment requirements.
   const result = await middleware.processOriginRequest(
     request,
-    parsedRequest.host,
+    event.Records[0].cf.config.distributionDomainName,
   );
 
   const paymentVerified =
