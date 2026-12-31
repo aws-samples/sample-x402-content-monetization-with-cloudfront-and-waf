@@ -10,7 +10,7 @@
  * - Settlement header + success status (settle)
  * - Settlement header + error status (skip settlement)
  * - Settlement success
- * - Settlement failure (log and return origin response)
+ * - Settlement failure (log and return 402)
  * - Response header cleanup
  *
  */
@@ -18,6 +18,7 @@
 import type {
   CloudFrontResponseEvent,
   CloudFrontResponse,
+  CloudFrontResultResponse,
 } from 'aws-lambda';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import { mockClient } from 'aws-sdk-client-mock';
@@ -556,24 +557,24 @@ describe('Origin Response Handler - Integration Tests', () => {
   });
 
   // -------------------------------------------------------------------------
-  // Scenario 5: Settlement failure (log and return origin response)
+  // Scenario 5: Settlement failure (log and return 402)
   // -------------------------------------------------------------------------
-  describe('Scenario: Settlement failure (log and return origin response)', () => {
+  describe('Scenario: Settlement failure (log and return 402)', () => {
     beforeEach(() => {
       setupTestnetSsmMock();
     });
 
     /**
-     * When settlement fails, the origin response should be returned
-     * unchanged and the failure should be logged.
+     * When settlement fails, the middleware's 402 should be returned and the
+     * failure should be logged.
      */
-    it('should return origin response and log failure when middleware returns settlement-failed', async () => {
+    it('should return the 402 and log failure when middleware returns settlement-failed', async () => {
       const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation();
 
       const errorMessage = 'Settlement transaction reverted';
       const failedResponse = {
-        status: '200',
-        statusDescription: 'OK',
+        status: '402',
+        statusDescription: 'Payment Required',
         headers: {
           'content-type': [{ key: 'Content-Type', value: 'application/json' }],
         },
@@ -596,9 +597,9 @@ describe('Origin Response Handler - Integration Tests', () => {
 
       const result = await handler(event);
 
-      // Response should be returned
+      // The middleware's 402 should be returned
       const cfResponse = result as CloudFrontResponse;
-      expect(cfResponse.status).toBe('200');
+      expect(cfResponse.status).toBe('402');
 
       // Settlement header should be removed
       expect(cfResponse.headers['x-x402-pending-settlement']).toBeUndefined();
@@ -624,7 +625,7 @@ describe('Origin Response Handler - Integration Tests', () => {
       consoleErrorSpy.mockRestore();
     });
 
-    it('should return origin response when middleware throws an exception', async () => {
+    it('should return 402 without the content when middleware throws an exception', async () => {
       jest.spyOn(console, 'error').mockImplementation();
 
       setupMiddlewareMockThrow(new TypeError('fetch failed'));
@@ -640,9 +641,13 @@ describe('Origin Response Handler - Integration Tests', () => {
 
       const result = await handler(event);
 
-      // Response should still be returned (settlement failure is non-fatal)
+      // Fail closed: no confirmed settlement, no content
       const cfResponse = result as CloudFrontResponse;
-      expect(cfResponse.status).toBe('200');
+      expect(cfResponse.status).toBe('402');
+      expect(cfResponse.headers['cache-control'][0].value).toBe('no-store');
+      expect((result as CloudFrontResultResponse).body).toBe(
+        JSON.stringify({ error: 'Settlement failed' }),
+      );
 
       // Settlement header should be removed
       expect(cfResponse.headers['x-x402-pending-settlement']).toBeUndefined();
@@ -650,7 +655,7 @@ describe('Origin Response Handler - Integration Tests', () => {
       jest.restoreAllMocks();
     });
 
-    it('should return origin response when middleware throws a timeout error', async () => {
+    it('should return 402 without the content when middleware throws a timeout error', async () => {
       jest.spyOn(console, 'error').mockImplementation();
 
       const timeoutError = new DOMException('The operation was aborted', 'TimeoutError');
@@ -667,9 +672,13 @@ describe('Origin Response Handler - Integration Tests', () => {
 
       const result = await handler(event);
 
-      // Response should still be returned
+      // Fail closed: no confirmed settlement, no content
       const cfResponse = result as CloudFrontResponse;
-      expect(cfResponse.status).toBe('200');
+      expect(cfResponse.status).toBe('402');
+      expect(cfResponse.headers['cache-control'][0].value).toBe('no-store');
+      expect((result as CloudFrontResultResponse).body).toBe(
+        JSON.stringify({ error: 'Settlement failed' }),
+      );
 
       jest.restoreAllMocks();
     });
@@ -691,8 +700,8 @@ describe('Origin Response Handler - Integration Tests', () => {
         mockCreateX402Middleware.mockReset();
 
         const failedResponse = {
-          status: '200',
-          statusDescription: 'OK',
+          status: '402',
+          statusDescription: 'Payment Required',
           headers: {
             'content-type': [{ key: 'Content-Type', value: 'application/json' }],
           },
@@ -715,7 +724,7 @@ describe('Origin Response Handler - Integration Tests', () => {
         const result = await handler(event);
 
         const cfResponse = result as CloudFrontResponse;
-        expect(cfResponse.status).toBe('200');
+        expect(cfResponse.status).toBe('402');
       }
 
       consoleSpy.mockRestore();

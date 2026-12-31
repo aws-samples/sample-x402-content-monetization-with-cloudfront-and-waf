@@ -7,7 +7,8 @@
  * 3. If not present → passes through response unchanged
  * 4. If present + origin status >= 400 → skips settlement, logs failure
  * 5. If present + origin status < 400 → delegates to x402 middleware for settlement
- * 6. Logs settlement result via structured logger
+ * 6. If settlement fails or throws → returns 402 without the origin content
+ * 7. Logs settlement result via structured logger
  *
  */
 
@@ -24,6 +25,7 @@ import { createCdpFacilitatorConfig } from '../shared/cdp-auth';
 import { emitSettlement } from '../shared/logger';
 import type { LogContext } from '../shared/logger';
 import { createX402Middleware } from '../shared/x402-middleware';
+import { createSettlementFailedResponse } from '../shared/to-lambda-response';
 import {
   Headers,
   RouteDefaults,
@@ -112,7 +114,7 @@ function extractPrice(
  * before returning to the client, regardless of settlement outcome.
  *
  * @param event - CloudFront origin-response event
- * @returns CloudFront response (with settlement header removed)
+ * @returns Origin response (with settlement header removed), or a 402 if settlement failed
  *
  */
 export const handler = async (
@@ -191,8 +193,7 @@ export const handler = async (
   } catch (error: unknown) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     emitSettlement(logCtx, 'failure', { error: `Settlement error: ${errorMessage}` });
+    // Fail closed: without a confirmed settlement, the content is not released
+    return createSettlementFailedResponse(response);
   }
-
-  // Return the origin response (with settlement header already removed)
-  return response;
 };

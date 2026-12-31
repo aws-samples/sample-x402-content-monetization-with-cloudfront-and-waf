@@ -84,10 +84,15 @@ interface FacilitatorBehavior {
   verifyInvalidReason?: string;
   settleSuccess: boolean;
   settleErrorReason?: string;
+  /** Settle each payment nonce once, as the USDC contract does. */
+  settleOncePerNonce?: boolean;
+  /** Fail the settle call itself, as when the facilitator is down. */
+  settleUnreachable?: boolean;
 }
 
 let facilitatorCalls: FacilitatorCall[] = [];
 let behavior: FacilitatorBehavior;
+let settledNonces: Set<string>;
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -98,6 +103,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 function installFakeFacilitator(): void {
   facilitatorCalls = [];
+  settledNonces = new Set();
   global.fetch = jest.fn(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input.toString();
     const body = init?.body ? JSON.parse(init.body as string) : undefined;
@@ -124,10 +130,19 @@ function installFakeFacilitator(): void {
 
     if (url.endsWith('/settle')) {
       facilitatorCalls.push({ endpoint: 'settle', body });
+      if (behavior.settleUnreachable) {
+        throw new TypeError('fetch failed');
+      }
+      let success = behavior.settleSuccess;
+      if (behavior.settleOncePerNonce) {
+        const { nonce } = body.paymentPayload.payload.authorization;
+        success = success && !settledNonces.has(nonce);
+        settledNonces.add(nonce);
+      }
       return jsonResponse({
-        success: behavior.settleSuccess,
-        errorReason: behavior.settleSuccess ? undefined : behavior.settleErrorReason,
-        transaction: behavior.settleSuccess ? TX_HASH : '',
+        success,
+        errorReason: success ? undefined : behavior.settleErrorReason,
+        transaction: success ? TX_HASH : '',
         network: CONFIG.network,
         payer: CONFIG.payTo,
       });
@@ -405,29 +420,74 @@ describe('x402 full-flow integration (real @x402/core + @x402/evm)', () => {
     expect(facilitatorCalls.some((c) => c.endpoint === 'verify')).toBe(true);
   });
 
-  it('settlement failure → origin-response still returns the origin body, settlement header absent', async () => {
-    behavior = { verifyValid: true, settleSuccess: false, settleErrorReason: 'insufficient_funds' };
-
+  /** Pay for `/api/premium` once and return the signed payment header. */
+  async function signOnePayment(): Promise<string> {
     const unpaid = (await originRequestHandler(
       originRequestEvent(buildRequest()),
     )) as CloudFrontResultResponse;
-    const requirements: PaymentRequirements = JSON.parse(unpaid.body as string).accepts[0];
+    return buildPaymentSignature(JSON.parse(unpaid.body as string).accepts[0]);
+  }
 
-    const forwarded = (await originRequestHandler(
-      originRequestEvent(buildRequest({ 'payment-signature': buildPaymentSignature(requirements) })),
-    )) as CloudFrontRequest;
+  /** Run origin-request, asserting that the payment passed verification. */
+  async function verifyAndForward(signature: string, uri: string): Promise<CloudFrontRequest> {
+    const request = { ...buildRequest({ 'payment-signature': signature }), uri };
+    const forwarded = await originRequestHandler(originRequestEvent(request));
+    expect(isRequest(forwarded)).toBe(true);
+    return forwarded as CloudFrontRequest;
+  }
 
-    const respResult = (await originResponseHandler(
+  function expectContentWithheld(response: CloudFrontResultResponse): void {
+    expect(response.status).toBe('402');
+    expect(response.headers?.['cache-control']?.[0]?.value).toBe('no-store');
+    expect(response.body).toBe(JSON.stringify({ error: 'Settlement failed' }));
+  }
+
+  it('settlement failure → 402 without the origin body', async () => {
+    behavior = { verifyValid: true, settleSuccess: false, settleErrorReason: 'insufficient_funds' };
+
+    const forwarded = await verifyAndForward(await signOnePayment(), '/api/premium');
+    const response = (await originResponseHandler(
       originResponseEvent(forwarded, '200'),
     )) as CloudFrontResultResponse;
 
-    // Origin content is still delivered.
-    expect(respResult.status).toBe('200');
-    // Failed settlement → if a payment-response header is present, it reports failure.
-    const settleHeader = respResult.headers?.['payment-response']?.[0]?.value;
-    if (settleHeader) {
-      expect(decodePaymentResponseHeader(settleHeader).success).toBe(false);
-    }
+    expectContentWithheld(response);
+    const settleHeader = response.headers?.['payment-response']?.[0]?.value;
+    expect(decodePaymentResponseHeader(settleHeader!).success).toBe(false);
     expect(facilitatorCalls.filter((c) => c.endpoint === 'settle').length).toBe(1);
+  });
+
+  it('facilitator unreachable at settlement → 402 without the origin body', async () => {
+    behavior = { verifyValid: true, settleSuccess: true, settleUnreachable: true };
+
+    const forwarded = await verifyAndForward(await signOnePayment(), '/api/premium');
+    const response = (await originResponseHandler(
+      originResponseEvent(forwarded, '200'),
+    )) as CloudFrontResultResponse;
+
+    expectContentWithheld(response);
+  });
+
+  it('one payment on 10 parallel requests → content is released exactly once', async () => {
+    behavior = {
+      verifyValid: true,
+      settleSuccess: true,
+      settleErrorReason: 'nonce_already_used',
+      settleOncePerNonce: true,
+    };
+
+    const signature = await signOnePayment();
+    const uris = Array.from({ length: 10 }, (_, i) => (i % 2 ? '/api/sports.json' : '/api/fashion.json'));
+
+    // Every request passes verification before any of them settles.
+    const forwarded = await Promise.all(uris.map((uri) => verifyAndForward(signature, uri)));
+    const responses = (await Promise.all(
+      forwarded.map((request) => originResponseHandler(originResponseEvent(request, '200'))),
+    )) as CloudFrontResultResponse[];
+
+    expect(facilitatorCalls.filter((c) => c.endpoint === 'settle').length).toBe(10);
+    expect(responses.filter((r) => r.status === '200').length).toBe(1);
+    const refused = responses.filter((r) => r.status !== '200');
+    expect(refused.length).toBe(9);
+    refused.forEach(expectContentWithheld);
   });
 });

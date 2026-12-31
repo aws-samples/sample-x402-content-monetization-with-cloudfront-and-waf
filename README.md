@@ -86,7 +86,11 @@ sequenceDiagram
                 Origin->>LRes: Origin Response event
                 alt Status < 400
                     LRes->>Facilitator: Settle payment
-                    LRes-->>Agent: Content response
+                    alt Settlement confirmed
+                        LRes-->>Agent: Content response
+                    else Settlement failed or not confirmed
+                        LRes-->>Agent: 402 without content
+                    end
                 else Status >= 400
                     LRes-->>Agent: Error response (no settlement)
                 end
@@ -94,6 +98,12 @@ sequenceDiagram
         end
     end
 ```
+
+### When Settlement Fails
+
+Content is released only after the facilitator confirms the settlement. If settlement fails, or the facilitator can't be reached, the client gets a `402` with `{"error":"Settlement failed"}` and no content.
+
+**Tradeoff:** if the facilitator settles the payment but its reply is lost (for example, a timeout), the buyer has paid and still gets a `402`. Sending the same payment again doesn't help, because each signed payment can be settled only once. The sample doesn't detect or refund this case. To find affected payments, compare the `settlement` log events that have `"result":"failure"` with the transfers your `PayTo` address received.
 
 ## Route Configuration
 
