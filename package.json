@@ -26,8 +26,8 @@
   ],
   "license": "MIT-0",
   "dependencies": {
-    "@x402/core": "^2.21.0",
-    "@x402/evm": "^2.21.0",
+    "@x402/core": "^2.35.0",
+    "@x402/evm": "^2.35.0",
     "jose": "^6.2.8"
   },
   "devDependencies": {
@@ -36,21 +36,25 @@
     "@aws-sdk/client-secrets-manager": "^3.1105.0",
     "@aws-sdk/client-ssm": "^3.1105.0",
     "@aws-sdk/client-wafv2": "^3.1105.0",
-    "@coinbase/cdp-sdk": "^1.55.0",
+    "@coinbase/cdp-sdk": "^1.65.0",
     "@types/aws-lambda": "^8.10.162",
     "@types/jest": "^30.0.0",
     "@types/node": "^26.1.2",
-    "@x402/fetch": "^2.21.0",
+    "@x402/fetch": "^2.35.0",
     "aws-sdk-client-mock": "^4.1.0",
     "aws-sdk-client-mock-jest": "^4.1.0",
     "dotenv": "^17.4.2",
     "esbuild": "^0.28.1",
     "fast-check": "^4.9.0",
-    "jest": "^30.4.2",
-    "ts-jest": "^29.4.12",
+    "jest": "^30.5.2",
+    "ts-jest": "^29.4.16",
     "typescript": "^5.9.3"
   },
   "overrides": {
-    "axios": "^1.19.0"
+    "viem": {
+      "ws": "^8.23.4"
+    },
+    "glob": "^15.0.20",
+    "minimatch": "^11.0.31"
   }
 }

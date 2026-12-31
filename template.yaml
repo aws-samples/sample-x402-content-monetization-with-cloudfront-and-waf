@@ -24,7 +24,7 @@ Metadata:
     Minify: true
     Target: es2024
     # The AWS SDK is provided by the nodejs24.x runtime, so it is excluded from
-    # the bundle to keep the Lambda@Edge artifacts small (~128 KB) and cold
+    # the bundle to keep the Lambda@Edge artifacts small (~540 KB) and cold
     # starts fast — these functions run on every request at every edge location.
     #
     # Consequence: @aws-sdk/* packages are declared in devDependencies, not
